@@ -1,17 +1,44 @@
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var aspireUrls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
+builder.WebHost.ConfigureKestrel(k =>
+{
+    k.ListenAnyIP(5101); // Primary Mock LLM (fronted by Toxiproxy on 8666)
+    k.ListenAnyIP(5102); // Backup Mock LLM (fallback destination)
+
+    if (!string.IsNullOrWhiteSpace(aspireUrls))
+    {
+        foreach (var raw in aspireUrls.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (Uri.TryCreate(raw, UriKind.Absolute, out var uri) && uri.Port is not (5101 or 5102))
+            {
+                k.ListenLocalhost(uri.Port);
+            }
+        }
+    }
+});
+
 var app = builder.Build();
 
-app.MapGet("/health", () => Results.Ok(new { status = "healthy", service = "mock-upstreams" }));
+static string GetProviderName(HttpContext ctx) =>
+    ctx.Connection.LocalPort == 5102 ? "llm-backup" : "llm-primary";
+
+app.MapGet("/health", (HttpContext ctx) =>
+    Results.Ok(new { status = "healthy", provider = GetProviderName(ctx), port = ctx.Connection.LocalPort }));
 
 app.MapPost("/v1/chat/completions", async (HttpContext ctx, CancellationToken ct) =>
 {
+    var provider = GetProviderName(ctx);
+    ctx.Response.Headers["X-Mock-Provider"] = provider;
+
     using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
     var root = doc.RootElement;
     var model = root.TryGetProperty("model", out var m) ? m.GetString() ?? "mock-gpt" : "mock-gpt";
     var stream = root.TryGetProperty("stream", out var s) && s.GetBoolean();
     var delayMs = root.TryGetProperty("mock_delay_ms", out var d) ? d.GetInt32() : 25;
+    var completionTokens = root.TryGetProperty("mock_completion_tokens", out var c) ? c.GetInt32() : 12;
 
     if (delayMs > 0)
     {
@@ -25,23 +52,29 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx, CancellationToken ct
             id = $"chatcmpl-{Guid.NewGuid():N}",
             @object = "chat.completion",
             model,
+            provider,
             choices = new[]
             {
                 new
                 {
                     index = 0,
-                    message = new { role = "assistant", content = "Mock LLM response from Aegis.MockUpstreams." },
+                    message = new { role = "assistant", content = $"Response from {provider} ({model})." },
                     finish_reason = "stop"
                 }
             },
-            usage = new { prompt_tokens = 24, completion_tokens = 12, total_tokens = 36 }
+            usage = new
+            {
+                prompt_tokens = 24,
+                completion_tokens = completionTokens,
+                total_tokens = 24 + completionTokens
+            }
         });
     }
 
     ctx.Response.Headers.ContentType = "text/event-stream";
     ctx.Response.Headers.CacheControl = "no-cache";
 
-    var tokens = new[] { "AegisMCP ", "streaming ", "mock ", "tokens ", "OK." };
+    var tokens = new[] { $"[{provider}] ", "AegisMCP ", "streaming ", "tokens ", "OK." };
     foreach (var token in tokens)
     {
         var chunk = JsonSerializer.Serialize(new
@@ -62,7 +95,12 @@ app.MapPost("/v1/chat/completions", async (HttpContext ctx, CancellationToken ct
         @object = "chat.completion.chunk",
         model,
         choices = Array.Empty<object>(),
-        usage = new { prompt_tokens = 24, completion_tokens = tokens.Length, total_tokens = 24 + tokens.Length }
+        usage = new
+        {
+            prompt_tokens = 24,
+            completion_tokens = completionTokens,
+            total_tokens = 24 + completionTokens
+        }
     });
     await ctx.Response.WriteAsync($"data: {usageChunk}\n\n", ct);
     await ctx.Response.WriteAsync("data: [DONE]\n\n", ct);

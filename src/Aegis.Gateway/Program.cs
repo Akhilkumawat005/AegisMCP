@@ -1,13 +1,92 @@
+using System.Net;
+using Aegis.Gateway.Llm;
 using Aegis.Gateway.Mcp;
+using Aegis.Gateway.Resilience;
 using Aegis.Gateway.Security;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Extensions.Http.Resilience;
 using Microsoft.IdentityModel.Tokens;
+using Polly;
+using Polly.Timeout;
 
 var builder = WebApplication.CreateBuilder(args);
 
 var authority = builder.Configuration["AegisAuth:Authority"] ?? "http://127.0.0.1:8080/realms/aegis";
 var resourceId = builder.Configuration["AegisAuth:ResourceIdentifier"] ?? "http://127.0.0.1:5000/mcp";
 var prmUrl = "http://127.0.0.1:5000/.well-known/oauth-protected-resource/mcp";
+var primaryUrl = builder.Configuration["LlmUpstreams:PrimaryBaseUrl"] ?? "http://127.0.0.1:8666";
+var backupUrl = builder.Configuration["LlmUpstreams:BackupBaseUrl"] ?? "http://127.0.0.1:5102";
+
+// Aspire Redis client (auto-wires IConnectionMultiplexer to Aspire's "redis" container)
+builder.AddRedisClient("redis");
+
+builder.Services.AddSingleton<GatewayMetricsStore>();
+builder.Services.AddSingleton<RedisTpmLimiter>();
+builder.Services.AddSingleton<VegasConcurrencyRegistry>();
+
+// Primary LLM Client with Ordered Polly v8 Pipeline:
+// Total Timeout (10s) -> Bounded Jittered Retry (1) -> Circuit Breaker -> Attempt / First-Token Timeout (2s)
+builder.Services
+    .AddHttpClient("llm-primary", client =>
+    {
+        client.BaseAddress = new Uri(primaryUrl);
+        client.Timeout = Timeout.InfiniteTimeSpan;
+    })
+    .AddResilienceHandler("llm-primary-pipeline", (pipelineBuilder, context) =>
+    {
+        var metrics = context.ServiceProvider.GetRequiredService<GatewayMetricsStore>();
+        var logger = context.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Aegis.CircuitBreaker");
+        metrics.SetCircuitState("llm-primary", 0);
+
+        var transientPredicate = new PredicateBuilder<HttpResponseMessage>()
+            .Handle<HttpRequestException>()
+            .Handle<TimeoutRejectedException>()
+            .HandleResult(r => r.StatusCode == HttpStatusCode.TooManyRequests || (int)r.StatusCode >= 500);
+
+        pipelineBuilder
+            .AddTimeout(TimeSpan.FromSeconds(10))
+            .AddRetry(new HttpRetryStrategyOptions
+            {
+                MaxRetryAttempts = 1,
+                BackoffType = DelayBackoffType.Exponential,
+                Delay = TimeSpan.FromMilliseconds(200),
+                UseJitter = true,
+                ShouldHandle = transientPredicate
+            })
+            .AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
+            {
+                FailureRatio = 0.5,
+                MinimumThroughput = 3,
+                SamplingDuration = TimeSpan.FromSeconds(30),
+                BreakDuration = TimeSpan.FromSeconds(30),
+                ShouldHandle = transientPredicate,
+                OnOpened = args =>
+                {
+                    metrics.SetCircuitState("llm-primary", 1);
+                    logger.LogWarning("Circuit OPENED for llm-primary for {Duration}s", args.BreakDuration.TotalSeconds);
+                    return ValueTask.CompletedTask;
+                },
+                OnHalfOpened = _ =>
+                {
+                    metrics.SetCircuitState("llm-primary", 2);
+                    logger.LogInformation("Circuit HALF-OPEN for llm-primary (probing)");
+                    return ValueTask.CompletedTask;
+                },
+                OnClosed = _ =>
+                {
+                    metrics.SetCircuitState("llm-primary", 0);
+                    logger.LogInformation("Circuit CLOSED for llm-primary (recovered)");
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .AddTimeout(TimeSpan.FromSeconds(2)); // First-Token / Attempt Timeout
+    });
+
+builder.Services.AddHttpClient("llm-backup", client =>
+{
+    client.BaseAddress = new Uri(backupUrl);
+    client.Timeout = TimeSpan.FromSeconds(15);
+});
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -15,7 +94,7 @@ builder.Services
     {
         options.Authority = authority;
         options.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
-        options.MapInboundClaims = false; // Keep raw JWT claims: sub, azp, scope, aud, iss
+        options.MapInboundClaims = false;
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuer = true,
@@ -52,7 +131,9 @@ var app = builder.Build();
 
 app.MapGet("/health", () => Results.Ok(new { status = "healthy", service = "aegis-gateway" }));
 
-// OAuth 2.1 Protected Resource Metadata (RFC 9728 / MCP 2026-07-28)
+app.MapGet("/metrics/summary", (GatewayMetricsStore metrics, VegasConcurrencyRegistry registry) =>
+    Results.Ok(metrics.GetSnapshot(registry.GetAllStats())));
+
 app.MapGet("/.well-known/oauth-protected-resource/mcp", () => Results.Ok(new
 {
     resource = resourceId,
@@ -63,10 +144,13 @@ app.MapGet("/.well-known/oauth-protected-resource/mcp", () => Results.Ok(new
 
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseMiddleware<VirtualKeyMiddleware>();
+app.UseMiddleware<AdaptiveConcurrencyMiddleware>();
+
+app.MapPost("/v1/chat/completions", LlmRouterEndpoint.HandleChatCompletionsAsync);
 
 app.MapReverseProxy(proxyPipeline =>
 {
-    proxyPipeline.UseMiddleware<VirtualKeyMiddleware>();
     proxyPipeline.UseMiddleware<McpProtocolMiddleware>();
 });
 
