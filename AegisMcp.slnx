@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Aegis.AppHost/Aegis.AppHost.csproj" />
+    <Project Path="src/Aegis.Gateway/Aegis.Gateway.csproj" />
+    <Project Path="src/Aegis.MockUpstreams/Aegis.MockUpstreams.csproj" />
+  </Folder>
+</Solution>

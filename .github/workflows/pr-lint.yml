@@ -1,0 +1,29 @@
+name: Validate PR Title & Jira Key
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  lint-pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            docs
+            chore
+            refactor
+            test
+            perf
+            ci
+          requireScope: true
+          subjectPattern: ^\[AEGIS-\d+\]\s.+$
+          subjectPatternError: "PR title must include a Jira key, e.g. feat(bootstrap): [AEGIS-1] scaffold Aspire 17 topology"
