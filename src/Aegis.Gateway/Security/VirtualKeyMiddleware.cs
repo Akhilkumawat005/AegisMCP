@@ -6,25 +6,34 @@ public sealed record VirtualKeyPolicy(
     string TenantId,
     string Team,
     int TpmLimit,
+    int BurstCapacity,
     int MaxTokensCap,
     HashSet<string> AllowedModels);
 
 public sealed class VirtualKeyMiddleware(RequestDelegate next, ILogger<VirtualKeyMiddleware> logger)
 {
-    // Seeded dev keys; moved into PostgreSQL virtual_keys table in Milestone 4
     private static readonly Dictionary<string, VirtualKeyPolicy> Policies = new(StringComparer.Ordinal)
     {
         ["vk-dev-demo-001"] = new(
             TenantId: "tenant-alpha",
             Team: "platform-engineering",
             TpmLimit: 60_000,
+            BurstCapacity: 60_000,
             MaxTokensCap: 2_048,
             AllowedModels: new(StringComparer.OrdinalIgnoreCase) { "chat-fast", "reasoning-primary" }),
         ["vk-restricted-002"] = new(
             TenantId: "tenant-beta",
             Team: "support-bot",
             TpmLimit: 10_000,
+            BurstCapacity: 10_000,
             MaxTokensCap: 512,
+            AllowedModels: new(StringComparer.OrdinalIgnoreCase) { "chat-fast" }),
+        ["vk-tight-budget-003"] = new(
+            TenantId: "tenant-tight",
+            Team: "qa-budget-test",
+            TpmLimit: 300,
+            BurstCapacity: 300,
+            MaxTokensCap: 200,
             AllowedModels: new(StringComparer.OrdinalIgnoreCase) { "chat-fast" })
     };
 

@@ -1,0 +1,8 @@
+[
+  {
+    "name": "llm-primary",
+    "listen": "0.0.0.0:8666",
+    "upstream": "host.docker.internal:5101",
+    "enabled": true
+  }
+]

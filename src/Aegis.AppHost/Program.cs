@@ -9,6 +9,7 @@ var postgres = builder.AddPostgres("postgres")
 var redis = builder.AddRedis("redis");
 
 var keycloakRealmDir = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", "infra", "keycloak"));
+var toxiproxyConfigDir = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", "infra", "toxiproxy"));
 
 var keycloak = builder.AddContainer("keycloak", "quay.io/keycloak/keycloak", "26.8.3")
     .WithEnvironment("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
@@ -21,6 +22,8 @@ var keycloak = builder.AddContainer("keycloak", "quay.io/keycloak/keycloak", "26
     .WithHttpHealthCheck("/realms/aegis/.well-known/openid-configuration");
 
 var toxiproxy = builder.AddContainer("toxiproxy", "ghcr.io/shopify/toxiproxy", "2.12.0")
+    .WithBindMount(toxiproxyConfigDir, "/config", isReadOnly: true)
+    .WithArgs("-host=0.0.0.0", "-config=/config/proxies.json")
     .WithHttpEndpoint(port: 8474, targetPort: 8474, name: "control")
     .WithEndpoint(port: 8666, targetPort: 8666, name: "llm-proxy");
 
@@ -38,6 +41,7 @@ builder.AddDotnetProject("aegis-gateway", "../Aegis.Gateway/Aegis.Gateway.csproj
     .WithReference(redis)
     .WithReference(mockUpstreams)
     .WithReference(mcpTools)
+    .WaitFor(redis)
     .WithExternalHttpEndpoints();
 
 builder.Build().Run();
