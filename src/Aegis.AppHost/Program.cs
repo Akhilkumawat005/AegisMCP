@@ -8,6 +8,9 @@ var postgres = builder.AddPostgres("postgres")
 
 var redis = builder.AddRedis("redis");
 
+var nats = builder.AddNats("nats")
+    .WithJetStream();
+
 var keycloakRealmDir = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", "infra", "keycloak"));
 var toxiproxyConfigDir = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", "infra", "toxiproxy"));
 
@@ -33,15 +36,20 @@ var mockUpstreams = builder.AddDotnetProject(
 
 var mcpTools = builder.AddPythonApp("mcp-tools", "../Aegis.McpTools", "run.py")
     .WithUv()
+    .WithReference(nats)
+    .WaitFor(nats)
     .WithHttpEndpoint(port: 8001, env: "PORT")
     .WithHttpHealthCheck("/health");
 
 builder.AddDotnetProject("aegis-gateway", "../Aegis.Gateway/Aegis.Gateway.csproj")
     .WithReference(postgres)
     .WithReference(redis)
+    .WithReference(nats)
     .WithReference(mockUpstreams)
     .WithReference(mcpTools)
+    .WaitFor(postgres)
     .WaitFor(redis)
+    .WaitFor(nats)
     .WithExternalHttpEndpoints();
 
 builder.Build().Run();

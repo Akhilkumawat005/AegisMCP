@@ -1,13 +1,21 @@
 using System.Net;
+using Aegis.Gateway.Data;
 using Aegis.Gateway.Llm;
 using Aegis.Gateway.Mcp;
 using Aegis.Gateway.Resilience;
 using Aegis.Gateway.Security;
+using Aegis.Gateway.Workflows;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Http.Resilience;
 using Microsoft.IdentityModel.Tokens;
+using NATS.Client.JetStream;
+using NATS.Client.JetStream.Models;
 using Polly;
 using Polly.Timeout;
+using Wolverine;
+using Wolverine.EntityFrameworkCore;
+using Wolverine.Postgresql;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -16,16 +24,32 @@ var resourceId = builder.Configuration["AegisAuth:ResourceIdentifier"] ?? "http:
 var prmUrl = "http://127.0.0.1:5000/.well-known/oauth-protected-resource/mcp";
 var primaryUrl = builder.Configuration["LlmUpstreams:PrimaryBaseUrl"] ?? "http://127.0.0.1:8666";
 var backupUrl = builder.Configuration["LlmUpstreams:BackupBaseUrl"] ?? "http://127.0.0.1:5102";
+var mcpToolsUrl = builder.Configuration["McpUpstreams:ToolsBaseUrl"] ?? "http://127.0.0.1:8001";
+var pgConn = builder.Configuration.GetConnectionString("aegisdb")
+    ?? "Host=127.0.0.1;Port=5432;Database=aegisdb;Username=postgres;Password=postgres";
 
-// Aspire Redis client (auto-wires IConnectionMultiplexer to Aspire's "redis" container)
+// Aspire Redis & NATS JetStream clients
 builder.AddRedisClient("redis");
+builder.AddNatsClient("nats");
+builder.AddNatsJetStream();
+
+// EF Core PostgreSQL + WolverineFx v6 Transactional Outbox & Durable Scheduler (MIT)
+builder.Services.AddDbContextWithWolverineIntegration<AegisDbContext>(options =>
+    options.UseNpgsql(pgConn));
+
+builder.Host.UseWolverine(opts =>
+{
+    opts.UseRuntimeCompilation();
+    opts.PersistMessagesWithPostgresql(pgConn, "wolverine");
+    opts.UseEntityFrameworkCoreTransactions();
+    opts.Policies.UseDurableLocalQueues();
+    opts.Policies.AutoApplyTransactions();
+});
 
 builder.Services.AddSingleton<GatewayMetricsStore>();
 builder.Services.AddSingleton<RedisTpmLimiter>();
 builder.Services.AddSingleton<VegasConcurrencyRegistry>();
 
-// Primary LLM Client with Ordered Polly v8 Pipeline:
-// Total Timeout (10s) -> Bounded Jittered Retry (1) -> Circuit Breaker -> Attempt / First-Token Timeout (2s)
 builder.Services
     .AddHttpClient("llm-primary", client =>
     {
@@ -79,12 +103,18 @@ builder.Services
                     return ValueTask.CompletedTask;
                 }
             })
-            .AddTimeout(TimeSpan.FromSeconds(2)); // First-Token / Attempt Timeout
+            .AddTimeout(TimeSpan.FromSeconds(2));
     });
 
 builder.Services.AddHttpClient("llm-backup", client =>
 {
     client.BaseAddress = new Uri(backupUrl);
+    client.Timeout = TimeSpan.FromSeconds(15);
+});
+
+builder.Services.AddHttpClient("mcp-tools-direct", client =>
+{
+    client.BaseAddress = new Uri(mcpToolsUrl);
     client.Timeout = TimeSpan.FromSeconds(15);
 });
 
@@ -129,6 +159,23 @@ builder.Services
 
 var app = builder.Build();
 
+// Ensure PostgreSQL governance tables & NATS JetStream audit stream exist before accepting traffic
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AegisDbContext>();
+    await AegisDbContext.InitializeSchemaAsync(db);
+
+    var js = scope.ServiceProvider.GetRequiredService<INatsJSContext>();
+    try
+    {
+        await js.GetStreamAsync("AEGIS_AUDIT");
+    }
+    catch (NatsJSApiException)
+    {
+        await js.CreateStreamAsync(new StreamConfig(name: "AEGIS_AUDIT", subjects: ["aegis.audit.>"]));
+    }
+}
+
 app.MapGet("/health", () => Results.Ok(new { status = "healthy", service = "aegis-gateway" }));
 
 app.MapGet("/metrics/summary", (GatewayMetricsStore metrics, VegasConcurrencyRegistry registry) =>
@@ -141,6 +188,8 @@ app.MapGet("/.well-known/oauth-protected-resource/mcp", () => Results.Ok(new
     scopes_supported = new[] { "mcp:read", "mcp:write" },
     bearer_methods_supported = new[] { "header" }
 }));
+
+app.MapApprovalAndReceiptEndpoints();
 
 app.UseAuthentication();
 app.UseAuthorization();

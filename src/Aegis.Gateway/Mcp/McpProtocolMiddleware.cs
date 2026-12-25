@@ -1,4 +1,13 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using Aegis.Gateway.Data;
+using Aegis.Gateway.Workflows;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using Wolverine;
+using Wolverine.EntityFrameworkCore;
 
 namespace Aegis.Gateway.Mcp;
 
@@ -36,7 +45,6 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
             return;
         }
 
-        // 1. Stateless MCP 2026-07-28 accepts POST only (no GET SSE stream)
         if (!HttpMethods.IsPost(context.Request.Method))
         {
             context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
@@ -45,7 +53,6 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
             return;
         }
 
-        // 2. Reject untrusted browser Origin headers (prevents DNS rebinding / CSRF)
         var origin = context.Request.Headers.Origin.ToString();
         if (!string.IsNullOrEmpty(origin) && !TrustedOrigins.Contains(origin))
         {
@@ -54,26 +61,32 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
             return;
         }
 
-        // 3. Strip removed legacy session headers
         context.Request.Headers.Remove("Mcp-Session-Id");
         context.Request.Headers.Remove("Last-Event-ID");
 
-        // 4. Buffer and parse JSON-RPC 2.0 body
         context.Request.EnableBuffering();
+        string rawBody;
+        using (var reader = new StreamReader(context.Request.Body, Encoding.UTF8, leaveOpen: true))
+        {
+            rawBody = await reader.ReadToEndAsync(context.RequestAborted);
+        }
+        context.Request.Body.Position = 0;
+
         JsonDocument doc;
         try
         {
-            doc = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
+            doc = JsonDocument.Parse(rawBody);
         }
         catch (JsonException)
         {
             await WriteJsonRpcErrorAsync(context, StatusCodes.Status400BadRequest, null, -32700, "Parse error");
             return;
         }
-        finally
-        {
-            context.Request.Body.Position = 0;
-        }
+
+        string method;
+        string? toolName = null;
+        string canonicalArgs = "{}";
+        string subject;
 
         using (doc)
         {
@@ -88,12 +101,13 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                 ? JsonSerializer.Deserialize<object>(idEl.GetRawText())
                 : null;
 
-            var method = root.TryGetProperty("method", out var methodEl) && methodEl.ValueKind == JsonValueKind.String
+            method = root.TryGetProperty("method", out var methodEl) && methodEl.ValueKind == JsonValueKind.String
                 ? methodEl.GetString() ?? ""
                 : "";
 
             string? metaVersion = null;
-            string? toolName = null;
+            var hasClientCapabilities = false;
+
             if (root.TryGetProperty("params", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
             {
                 if (paramsEl.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String)
@@ -101,16 +115,27 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                     toolName = nameEl.GetString();
                 }
 
-                if (paramsEl.TryGetProperty("_meta", out var metaEl) &&
-                    metaEl.ValueKind == JsonValueKind.Object &&
-                    metaEl.TryGetProperty("io.modelcontextprotocol/protocolVersion", out var verEl) &&
-                    verEl.ValueKind == JsonValueKind.String)
+                if (paramsEl.TryGetProperty("arguments", out var argsEl))
                 {
-                    metaVersion = verEl.GetString();
+                    canonicalArgs = argsEl.GetRawText();
+                }
+
+                if (paramsEl.TryGetProperty("_meta", out var metaEl) && metaEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (metaEl.TryGetProperty("io.modelcontextprotocol/protocolVersion", out var verEl) &&
+                        verEl.ValueKind == JsonValueKind.String)
+                    {
+                        metaVersion = verEl.GetString();
+                    }
+
+                    if (metaEl.TryGetProperty("io.modelcontextprotocol/clientCapabilities", out var capsEl) &&
+                        capsEl.ValueKind == JsonValueKind.Object)
+                    {
+                        hasClientCapabilities = true;
+                    }
                 }
             }
 
-            // 5. Enforce MCP-Protocol-Version and Mcp-Method header consistency (-32020)
             var headerVersion = context.Request.Headers["MCP-Protocol-Version"].ToString();
             var headerMethod = context.Request.Headers["Mcp-Method"].ToString();
 
@@ -122,23 +147,6 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                 return;
             }
 
-            if (!string.IsNullOrEmpty(metaVersion) && !string.Equals(headerVersion, metaVersion, StringComparison.Ordinal))
-            {
-                await WriteJsonRpcErrorAsync(
-                    context, StatusCodes.Status400BadRequest, requestId, -32020,
-                    "HeaderMismatch: MCP-Protocol-Version header does not match params._meta protocolVersion.");
-                return;
-            }
-
-            if (!string.IsNullOrEmpty(headerMethod) && !string.Equals(headerMethod, method, StringComparison.Ordinal))
-            {
-                await WriteJsonRpcErrorAsync(
-                    context, StatusCodes.Status400BadRequest, requestId, -32020,
-                    "HeaderMismatch: Mcp-Method header does not match JSON-RPC method.");
-                return;
-            }
-
-            // 6. Enforce supported protocol version (-32022 UnsupportedProtocolVersion)
             if (!string.Equals(headerVersion, SupportedVersion, StringComparison.Ordinal))
             {
                 await WriteJsonRpcErrorAsync(
@@ -148,7 +156,6 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                 return;
             }
 
-            // 7. Reject removed legacy stateful methods (-32601)
             if (RemovedStatefulMethods.Contains(method))
             {
                 await WriteJsonRpcErrorAsync(
@@ -157,7 +164,24 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                 return;
             }
 
-            // 8. Serve mandatory server/discover directly at the gateway with cache hints
+            // Enforce MCP 2026-07-28 mandatory per-request _meta envelope at the gateway edge
+            if (string.IsNullOrEmpty(metaVersion) || !hasClientCapabilities)
+            {
+                await WriteJsonRpcErrorAsync(
+                    context, StatusCodes.Status400BadRequest, requestId, -32602,
+                    "params._meta must be an object carrying 'io.modelcontextprotocol/protocolVersion' and 'io.modelcontextprotocol/clientCapabilities'.");
+                return;
+            }
+
+            if (!string.Equals(headerVersion, metaVersion, StringComparison.Ordinal) ||
+                (!string.IsNullOrEmpty(headerMethod) && !string.Equals(headerMethod, method, StringComparison.Ordinal)))
+            {
+                await WriteJsonRpcErrorAsync(
+                    context, StatusCodes.Status400BadRequest, requestId, -32020,
+                    "HeaderMismatch: MCP-Protocol-Version and Mcp-Method headers must match request params.");
+                return;
+            }
+
             if (string.Equals(method, "server/discover", StringComparison.Ordinal))
             {
                 context.Response.StatusCode = StatusCodes.Status200OK;
@@ -171,19 +195,18 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                         resultType = "complete",
                         supportedVersions = new[] { SupportedVersion },
                         capabilities = new { tools = new { } },
-                        instructions = "AegisMCP gateway: read-only tools require mcp:read; mutating tools require mcp:write and approval.",
+                        instructions = "AegisMCP governance gateway: mutating tools require Idempotency-Key and HITL approval.",
                         ttlMs = 3_600_000,
                         cacheScope = "public",
                         _meta = new Dictionary<string, object>
                         {
-                            ["io.modelcontextprotocol/serverInfo"] = new { name = "AegisMCP", version = "0.2.0" }
+                            ["io.modelcontextprotocol/serverInfo"] = new { name = "AegisMCP", version = "0.4.0" }
                         }
                     }
                 });
                 return;
             }
 
-            // 9. Enforce OAuth 2.1 tool-level scopes (mcp:read vs mcp:write)
             var scopes = context.User.FindAll("scope")
                 .SelectMany(c => c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 .ToHashSet(StringComparer.Ordinal);
@@ -196,7 +219,6 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
 
             if (!scopes.Contains(requiredScope))
             {
-                logger.LogWarning("Forbidden MCP call {Method}/{Tool}: missing scope {Scope}", method, toolName ?? "n/a", requiredScope);
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 context.Response.Headers.WWWAuthenticate = $"Bearer error=\"insufficient_scope\", scope=\"{requiredScope}\"";
                 await context.Response.WriteAsJsonAsync(new
@@ -208,21 +230,219 @@ public sealed class McpProtocolMiddleware(RequestDelegate next, ILogger<McpProto
                 return;
             }
 
-            // 10. Anti-token-passthrough: strip caller's raw OAuth Bearer token before proxying downstream
-            var subject = context.User.FindFirst("azp")?.Value
-                          ?? context.User.FindFirst("sub")?.Value
-                          ?? "unknown";
+            subject = context.User.FindFirst("azp")?.Value
+                      ?? context.User.FindFirst("sub")?.Value
+                      ?? "unknown";
 
             context.Request.Headers.Remove("Authorization");
             context.Request.Headers["X-Aegis-Subject"] = subject;
             context.Request.Headers["X-Aegis-Scopes"] = string.Join(' ', scopes);
-
-            logger.LogInformation(
-                "Authorized MCP {Version} {Method} ({Tool}) for subject={Subject}",
-                headerVersion, method, toolName ?? "n/a", subject);
         }
 
+        if (!string.Equals(method, "tools/call", StringComparison.Ordinal) || string.IsNullOrEmpty(toolName))
+        {
+            await next(context);
+            return;
+        }
+
+        var outbox = context.RequestServices.GetRequiredService<IDbContextOutbox<AegisDbContext>>();
+        var traceId = Activity.Current?.TraceId.ToString() ?? context.TraceIdentifier;
+        var ct = context.RequestAborted;
+
+        var policy = await outbox.DbContext.ToolPolicies
+            .AsNoTracking()
+            .FirstOrDefaultAsync(x => x.ToolName == toolName, ct);
+
+        var policyMode = policy?.PolicyMode ?? "approval_required";
+
+        if (string.Equals(policyMode, "denied", StringComparison.Ordinal))
+        {
+            await PersistReceiptAndPublishAsync(outbox, traceId, subject, toolName, "DENIED", 0, 403, null, ct);
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = "policy_denied",
+                tool = toolName,
+                message = $"Tool '{toolName}' is explicitly blocked by AegisMCP gateway policy."
+            }, ct);
+            return;
+        }
+
+        if (string.Equals(policyMode, "approval_required", StringComparison.Ordinal))
+        {
+            var idempotencyKey = context.Request.Headers["Idempotency-Key"].ToString().Trim();
+            if (string.IsNullOrEmpty(idempotencyKey))
+            {
+                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    error = "missing_idempotency_key",
+                    tool = toolName,
+                    message = "Mutating tools require an Idempotency-Key header."
+                }, ct);
+                return;
+            }
+
+            var requestHash = ComputeSha256($"POST|/mcp|{subject}|{toolName}|{canonicalArgs}");
+
+            var existing = await outbox.DbContext.IdempotencyRecords
+                .AsNoTracking()
+                .FirstOrDefaultAsync(x => x.IdempotencyKey == idempotencyKey, ct);
+
+            if (existing is not null)
+            {
+                if (!string.Equals(existing.RequestHash, requestHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    logger.LogWarning("Idempotency mismatch for key={Key} tool={Tool}", idempotencyKey, toolName);
+                    context.Response.StatusCode = StatusCodes.Status422UnprocessableEntity;
+                    await context.Response.WriteAsJsonAsync(new
+                    {
+                        error = "idempotency_payload_mismatch",
+                        idempotency_key = idempotencyKey,
+                        message = "This Idempotency-Key was previously used with different arguments."
+                    }, ct);
+                    return;
+                }
+
+                context.Response.StatusCode = existing.HttpStatus;
+                context.Response.Headers["X-Aegis-Idempotent-Replay"] = "true";
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(existing.ResponseBody, ct);
+                return;
+            }
+
+            var timeoutSec = policy?.ApprovalTimeoutSec ?? 300;
+            if (int.TryParse(context.Request.Headers["X-Aegis-Approval-Timeout-Sec"], out var overrideSec))
+            {
+                timeoutSec = Math.Clamp(overrideSec, 5, 3600);
+            }
+
+            var workflowId = $"wf-{SanitizeSlug(subject)}-{SanitizeSlug(idempotencyKey)}";
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSec);
+
+            var acceptedPayload = JsonSerializer.Serialize(new
+            {
+                status = "PENDING_APPROVAL",
+                workflow_id = workflowId,
+                idempotency_key = idempotencyKey,
+                tool = toolName,
+                deadline_at = deadline,
+                decision_endpoint = $"/v1/approvals/{workflowId}/decision",
+                message = "Execution paused pending human sign-off. Workflow fails closed on timeout."
+            });
+
+            outbox.DbContext.IdempotencyRecords.Add(new IdempotencyRecordEntity
+            {
+                IdempotencyKey = idempotencyKey,
+                Subject = subject,
+                RequestHash = requestHash,
+                Status = "IN_PROGRESS",
+                HttpStatus = StatusCodes.Status202Accepted,
+                ResponseBody = acceptedPayload
+            });
+
+            outbox.DbContext.ApprovalRequests.Add(new ApprovalRequestEntity
+            {
+                WorkflowInstanceId = workflowId,
+                IdempotencyKey = idempotencyKey,
+                Subject = subject,
+                ToolName = toolName,
+                RequestPayloadJson = rawBody,
+                Status = "PENDING",
+                DeadlineAt = deadline
+            });
+
+            var receipt = new ActionReceiptEntity
+            {
+                TraceId = traceId,
+                Subject = subject,
+                InvokedTool = toolName,
+                PolicyVerdict = "APPROVAL_REQUIRED",
+                LatencyMs = 0,
+                StatusCode = StatusCodes.Status202Accepted,
+                WorkflowInstanceId = workflowId
+            };
+            outbox.DbContext.ActionReceipts.Add(receipt);
+
+            await outbox.PublishAsync(new ActionReceiptCreated(
+                receipt.ReceiptId, receipt.TraceId, receipt.Subject, receipt.InvokedTool,
+                receipt.PolicyVerdict, receipt.LatencyMs, receipt.StatusCode,
+                receipt.WorkflowInstanceId, receipt.CreatedAt));
+
+            await outbox.ScheduleAsync(new ApprovalDeadlineExpired(workflowId), TimeSpan.FromSeconds(timeoutSec));
+
+            try
+            {
+                await outbox.SaveChangesAndFlushMessagesAsync(ct);
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+            {
+                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    error = "idempotency_conflict",
+                    idempotency_key = idempotencyKey,
+                    message = "Concurrent request already in progress for this Idempotency-Key."
+                }, ct);
+                return;
+            }
+
+            context.Response.StatusCode = StatusCodes.Status202Accepted;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(acceptedPayload, ct);
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
         await next(context);
+        sw.Stop();
+
+        await PersistReceiptAndPublishAsync(
+            outbox, traceId, subject, toolName, "ALLOWED",
+            (int)sw.ElapsedMilliseconds, context.Response.StatusCode, null, CancellationToken.None);
+    }
+
+    private static async Task PersistReceiptAndPublishAsync(
+        IDbContextOutbox<AegisDbContext> outbox,
+        string traceId,
+        string subject,
+        string toolName,
+        string verdict,
+        int latencyMs,
+        int statusCode,
+        string? workflowId,
+        CancellationToken ct)
+    {
+        var receipt = new ActionReceiptEntity
+        {
+            TraceId = traceId,
+            Subject = subject,
+            InvokedTool = toolName,
+            PolicyVerdict = verdict,
+            LatencyMs = latencyMs,
+            StatusCode = statusCode,
+            WorkflowInstanceId = workflowId
+        };
+        outbox.DbContext.ActionReceipts.Add(receipt);
+
+        await outbox.PublishAsync(new ActionReceiptCreated(
+            receipt.ReceiptId, receipt.TraceId, receipt.Subject, receipt.InvokedTool,
+            receipt.PolicyVerdict, receipt.LatencyMs, receipt.StatusCode,
+            receipt.WorkflowInstanceId, receipt.CreatedAt));
+
+        await outbox.SaveChangesAndFlushMessagesAsync(ct);
+    }
+
+    private static string ComputeSha256(string input)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(input));
+        return Convert.ToHexStringLower(bytes);
+    }
+
+    private static string SanitizeSlug(string input)
+    {
+        var chars = input.Select(c => char.IsLetterOrDigit(c) || c == '-' ? c : '-').ToArray();
+        return new string(chars);
     }
 
     private static Task WriteJsonRpcErrorAsync(
