@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Aegis.Gateway.Observability;
 
 namespace Aegis.Gateway.Resilience;
 
@@ -27,6 +28,10 @@ public sealed class AdaptiveConcurrencyMiddleware(
         if (!limiter.TryAcquire(priorityTier, out var inFlight, out var currentLimit))
         {
             metrics.IncrementLoadShed(priorityTier);
+            AegisTelemetry.LoadShedTotal.Add(1,
+                new KeyValuePair<string, object?>("priority_tier", priorityTier),
+                new KeyValuePair<string, object?>("dependency", dependency));
+
             var jitterSeconds = Random.Shared.Next(1, 4);
             logger.LogWarning(
                 "Load shed {Tier} request on {Dependency}: inFlight={InFlight}, limit={Limit}",

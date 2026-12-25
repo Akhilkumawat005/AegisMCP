@@ -1,0 +1,65 @@
+rule_files:
+  - slo-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Case 1: Active 2% failure rate (20x burn on 99.9% SLO) -> MUST page via AegisFastBurnPage
+  - interval: 1m
+    input_series:
+      - series: 'aegis_requests_total{status_class="2xx"}'
+        values: '0+980x65'
+      - series: 'aegis_requests_total{status_class="5xx"}'
+        values: '0+20x65'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: AegisFastBurnPage
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "Fast error budget burn (14.4x): 2% of 30d budget spent in 1h"
+
+  # Case 2: Recovered outage (1h window still >1.44%, but last 5m = 0%) -> MUST NOT page!
+  - interval: 1m
+    input_series:
+      - series: 'aegis_requests_total{status_class="2xx"}'
+        values: '0+980x55 54900+1000x10'
+      - series: 'aegis_requests_total{status_class="5xx"}'
+        values: '0+20x55 1100+0x10'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: AegisFastBurnPage
+        exp_alerts: []
+
+  # Case 3: Healthy traffic at 0.05% errors (0.5x burn, within 0.1% budget) -> MUST stay silent
+  - interval: 1m
+    input_series:
+      - series: 'aegis_requests_total{status_class="2xx"}'
+        values: '0+9995x65'
+      - series: 'aegis_requests_total{status_class="5xx"}'
+        values: '0+5x65'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: AegisFastBurnPage
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: AegisChronicBurnTicket
+        exp_alerts: []
+
+  # Case 4: 10% fallback ratio sustained > 10m -> MUST fire AegisElevatedFallbackRatio
+  - interval: 1m
+    input_series:
+      - series: 'aegis_requests_total{model_group="chat-fast",status_class="2xx"}'
+        values: '0+100x20'
+      - series: 'aegis_fallback_success_total{model_group="chat-fast"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: AegisElevatedFallbackRatio
+        exp_alerts:
+          - exp_labels:
+              model_group: chat-fast
+              severity: warning
+            exp_annotations:
+              summary: "Over 5% of LLM calls are hitting fallback providers"

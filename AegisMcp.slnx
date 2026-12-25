@@ -4,4 +4,7 @@
     <Project Path="src/Aegis.Gateway/Aegis.Gateway.csproj" />
     <Project Path="src/Aegis.MockUpstreams/Aegis.MockUpstreams.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Aegis.ChaosTests/Aegis.ChaosTests.csproj" />
+  </Folder>
 </Solution>

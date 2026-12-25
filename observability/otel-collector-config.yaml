@@ -1,0 +1,76 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "0.0.0.0:4317"
+      http:
+        endpoint: "0.0.0.0:4318"
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+  filter/drop_noise:
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    policies:
+      - name: errors-policy
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces-policy
+        type: latency
+        latency:
+          threshold_ms: 500
+      - name: policy-or-fallback-traces
+        type: string_attribute
+        string_attribute:
+          key: aegis.policy.verdict
+          values: [DENIED, APPROVAL_REQUIRED, FALLBACK]
+      - name: baseline-probabilistic
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5
+  batch:
+    send_batch_size: 512
+    timeout: 2s
+
+connectors:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s]
+    dimensions:
+      - name: http.response.status_code
+      - name: gen_ai.operation.name
+      - name: gen_ai.provider.name
+    aggregation_cardinality_limit: 2000
+
+exporters:
+  otlphttp/grafana_cloud:
+    endpoint: "${env:GRAFANA_CLOUD_OTLP_ENDPOINT}"
+    headers:
+      Authorization: "Basic ${env:GRAFANA_CLOUD_OTLP_AUTH}"
+
+service:
+  telemetry:
+    metrics:
+      address: "0.0.0.0:8888"
+  pipelines:
+    traces/metrics_gen:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/drop_noise]
+      exporters: [spanmetrics]
+    traces/sampled:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/drop_noise, tail_sampling, batch]
+      exporters: [otlphttp/grafana_cloud]
+    metrics:
+      receivers: [otlp, spanmetrics]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/grafana_cloud]

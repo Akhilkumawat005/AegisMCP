@@ -2,6 +2,7 @@ using System.Net;
 using Aegis.Gateway.Data;
 using Aegis.Gateway.Llm;
 using Aegis.Gateway.Mcp;
+using Aegis.Gateway.Observability;
 using Aegis.Gateway.Resilience;
 using Aegis.Gateway.Security;
 using Aegis.Gateway.Workflows;
@@ -11,6 +12,9 @@ using Microsoft.Extensions.Http.Resilience;
 using Microsoft.IdentityModel.Tokens;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Polly;
 using Polly.Timeout;
 using Wolverine;
@@ -28,12 +32,30 @@ var mcpToolsUrl = builder.Configuration["McpUpstreams:ToolsBaseUrl"] ?? "http://
 var pgConn = builder.Configuration.GetConnectionString("aegisdb")
     ?? "Host=127.0.0.1;Port=5432;Database=aegisdb;Username=postgres;Password=postgres";
 
-// Aspire Redis & NATS JetStream clients
+var initialConcurrency = builder.Configuration.GetValue("AegisResilience:InitialConcurrencyLimit", 150);
+var minConcurrency = builder.Configuration.GetValue("AegisResilience:MinConcurrencyLimit", 30);
+var maxConcurrency = builder.Configuration.GetValue("AegisResilience:MaxConcurrencyLimit", 400);
+
+// OpenTelemetry Traces + Metrics (exports automatically to Aspire Dashboard or OTel Collector via OTLP)
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService(
+        serviceName: "aegis-gateway",
+        serviceVersion: AegisTelemetry.Version))
+    .WithTracing(tracing => tracing
+        .AddSource(AegisTelemetry.SourceName)
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddOtlpExporter())
+    .WithMetrics(metrics => metrics
+        .AddMeter(AegisTelemetry.SourceName)
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddOtlpExporter());
+
 builder.AddRedisClient("redis");
 builder.AddNatsClient("nats");
 builder.AddNatsJetStream();
 
-// EF Core PostgreSQL + WolverineFx v6 Transactional Outbox & Durable Scheduler (MIT)
 builder.Services.AddDbContextWithWolverineIntegration<AegisDbContext>(options =>
     options.UseNpgsql(pgConn));
 
@@ -48,7 +70,7 @@ builder.Host.UseWolverine(opts =>
 
 builder.Services.AddSingleton<GatewayMetricsStore>();
 builder.Services.AddSingleton<RedisTpmLimiter>();
-builder.Services.AddSingleton<VegasConcurrencyRegistry>();
+builder.Services.AddSingleton(new VegasConcurrencyRegistry(initialConcurrency, minConcurrency, maxConcurrency));
 
 builder.Services
     .AddHttpClient("llm-primary", client =>
@@ -73,16 +95,16 @@ builder.Services
             {
                 MaxRetryAttempts = 1,
                 BackoffType = DelayBackoffType.Exponential,
-                Delay = TimeSpan.FromMilliseconds(200),
+                Delay = TimeSpan.FromMilliseconds(100),
                 UseJitter = true,
                 ShouldHandle = transientPredicate
             })
             .AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
             {
-                FailureRatio = 0.5,
-                MinimumThroughput = 3,
-                SamplingDuration = TimeSpan.FromSeconds(30),
-                BreakDuration = TimeSpan.FromSeconds(30),
+                FailureRatio = 0.15,
+                MinimumThroughput = 5,
+                SamplingDuration = TimeSpan.FromSeconds(10),
+                BreakDuration = TimeSpan.FromSeconds(20),
                 ShouldHandle = transientPredicate,
                 OnOpened = args =>
                 {
@@ -159,7 +181,6 @@ builder.Services
 
 var app = builder.Build();
 
-// Ensure PostgreSQL governance tables & NATS JetStream audit stream exist before accepting traffic
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AegisDbContext>();

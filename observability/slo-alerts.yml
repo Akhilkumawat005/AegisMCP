@@ -1,0 +1,43 @@
+groups:
+  - name: aegis-slo-recording
+    rules:
+      - record: aegis:error_ratio:rate5m
+        expr: sum(rate(aegis_requests_total{status_class="5xx"}[5m])) / sum(rate(aegis_requests_total[5m]))
+      - record: aegis:error_ratio:rate30m
+        expr: sum(rate(aegis_requests_total{status_class="5xx"}[30m])) / sum(rate(aegis_requests_total[30m]))
+      - record: aegis:error_ratio:rate1h
+        expr: sum(rate(aegis_requests_total{status_class="5xx"}[1h])) / sum(rate(aegis_requests_total[1h]))
+      - record: aegis:error_ratio:rate6h
+        expr: sum(rate(aegis_requests_total{status_class="5xx"}[6h])) / sum(rate(aegis_requests_total[6h]))
+      - record: aegis:error_ratio:rate3d
+        expr: sum(rate(aegis_requests_total{status_class="5xx"}[3d])) / sum(rate(aegis_requests_total[3d]))
+
+  - name: aegis-slo-burn-alerts
+    rules:
+      - alert: AegisFastBurnPage
+        expr: aegis:error_ratio:rate1h > (14.4 * 0.001) and aegis:error_ratio:rate5m > (14.4 * 0.001)
+        labels:
+          severity: page
+        annotations:
+          summary: "Fast error budget burn (14.4x): 2% of 30d budget spent in 1h"
+      - alert: AegisSlowBurnPage
+        expr: aegis:error_ratio:rate6h > (6 * 0.001) and aegis:error_ratio:rate30m > (6 * 0.001)
+        labels:
+          severity: page
+        annotations:
+          summary: "Sustained error budget burn (6x): 5% of 30d budget spent in 6h"
+      - alert: AegisChronicBurnTicket
+        expr: aegis:error_ratio:rate3d > (1 * 0.001) and aegis:error_ratio:rate6h > (1 * 0.001)
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Chronic SLO drift (1x): 10% of 30d budget spent in 3d"
+      - alert: AegisElevatedFallbackRatio
+        expr: |
+          (sum by (model_group) (rate(aegis_fallback_success_total[5m]))
+           / sum by (model_group) (rate(aegis_requests_total[5m]))) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Over 5% of LLM calls are hitting fallback providers"

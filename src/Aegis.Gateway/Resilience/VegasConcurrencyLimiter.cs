@@ -4,9 +4,9 @@ namespace Aegis.Gateway.Resilience;
 
 public sealed class VegasConcurrencyLimiter(
     string dependencyName,
-    int initialLimit = 6,
-    int minLimit = 4,
-    int maxLimit = 200)
+    int initialLimit = 150,
+    int minLimit = 30,
+    int maxLimit = 400)
 {
     private readonly Lock _lock = new();
     private int _limit = initialLimit;
@@ -18,6 +18,7 @@ public sealed class VegasConcurrencyLimiter(
     private DateTimeOffset _windowStart = DateTimeOffset.UtcNow;
 
     public string DependencyName { get; } = dependencyName;
+    public int CurrentLimit { get { lock (_lock) { return _limit; } } }
 
     public bool TryAcquire(string priorityTier, out int currentInFlight, out int currentLimit)
     {
@@ -43,29 +44,38 @@ public sealed class VegasConcurrencyLimiter(
         }
     }
 
-    public void Release(double rttMs, bool isOverloadFailure)
+    public void Release(double rttMs, bool isOverloadFailure, bool forceWindowEvaluation = false)
     {
         lock (_lock)
         {
             if (_inFlight > 0) _inFlight--;
 
             var clampedRtt = Math.Max(0.5, rttMs);
-            if (!isOverloadFailure && clampedRtt < _baselineRttMs)
-            {
-                _baselineRttMs = clampedRtt;
-            }
-
             _windowRttSumMs += clampedRtt;
             _windowSamples++;
             if (isOverloadFailure) _windowFailures++;
 
             var now = DateTimeOffset.UtcNow;
-            if ((now - _windowStart).TotalSeconds < 1.0 || _windowSamples < 3)
+            if (!forceWindowEvaluation && ((now - _windowStart).TotalSeconds < 1.0 || _windowSamples < 3))
             {
                 return;
             }
 
-            var avgRtt = _windowRttSumMs / _windowSamples;
+            var avgRtt = _windowRttSumMs / Math.Max(1, _windowSamples);
+
+            // Track baseline using smoothed healthy window averages (ignores single-sample OS timer jitter)
+            if (_windowFailures == 0)
+            {
+                if (_baselineRttMs == double.MaxValue || avgRtt < _baselineRttMs)
+                {
+                    _baselineRttMs = avgRtt;
+                }
+                else
+                {
+                    _baselineRttMs = (_baselineRttMs * 0.95) + (avgRtt * 0.05);
+                }
+            }
+
             var baseline = _baselineRttMs == double.MaxValue ? avgRtt : _baselineRttMs;
 
             // TCP Vegas queue estimate: Q = L * (1 - RTT_baseline / RTT_current)
@@ -76,17 +86,13 @@ public sealed class VegasConcurrencyLimiter(
 
             if (_windowFailures > 0 || queueEstimate > beta)
             {
-                // Multiplicative decrease on congestion or overload failures
                 _limit = Math.Max(minLimit, (int)Math.Floor(_limit * 0.85));
             }
             else if (queueEstimate < alpha)
             {
-                // Additive increase when queues are healthy
                 _limit = Math.Min(maxLimit, _limit + 1);
             }
 
-            // Gentle baseline drift so long-term hardware/network changes don't freeze baseline
-            _baselineRttMs = baseline * 1.02;
             _windowRttSumMs = 0;
             _windowSamples = 0;
             _windowFailures = 0;
@@ -108,12 +114,12 @@ public sealed class VegasConcurrencyLimiter(
     }
 }
 
-public sealed class VegasConcurrencyRegistry
+public sealed class VegasConcurrencyRegistry(int initialLimit = 150, int minLimit = 30, int maxLimit = 400)
 {
     private readonly ConcurrentDictionary<string, VegasConcurrencyLimiter> _limiters = new(StringComparer.Ordinal);
 
     public VegasConcurrencyLimiter GetOrCreate(string dependency) =>
-        _limiters.GetOrAdd(dependency, name => new VegasConcurrencyLimiter(name));
+        _limiters.GetOrAdd(dependency, name => new VegasConcurrencyLimiter(name, initialLimit, minLimit, maxLimit));
 
     public IReadOnlyDictionary<string, object> GetAllStats() =>
         _limiters.ToDictionary(kv => kv.Key, kv => kv.Value.GetStats());
