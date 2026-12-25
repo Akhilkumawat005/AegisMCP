@@ -70,18 +70,15 @@ flowchart TB
 ### Embedded Control-Plane Dashboard (`http://127.0.0.1:5000/`)
 Live circuit-breaker status, TCP Vegas concurrency ceiling, interactive LLM playground (showing provider routing, fallback headers, and Redis TPM settlement), Human-in-the-Loop approval queue, and immutable Action Receipts:
 
-![AegisMCP Control-Plane Dashboard](docs/images/dashboard.png)
-
+![AegisMCP Control-Plane Dashboard](docs/images/Control-Plane%20Dashboard.png)
 ### Aspire 17 Polyglot Topology (10 Live Resources)
 Single-command `aspire run` orchestration managing .NET 10, Python 3.14 (`uv`), Keycloak 26.8.3, Toxiproxy 2.12.0, PostgreSQL 18.6, Redis 8.10, and NATS 2.15:
 
-![Aspire 17 Polyglot Resources](docs/images/aspire-resources.png)
-
+![Aspire 17 Polyglot Resources](docs/images/dashboard.png)
 ### Aspire 17 OpenTelemetry Distributed Traces
 Cross-service OpenTelemetry traces spanning `aegis-gateway` (C#), `mcp-tools` (Python), Wolverine inbox processing, and NATS JetStream `aegis.audit` events:
 
-![Aspire 17 OpenTelemetry Traces](docs/images/aspire-traces.png)
-
+![Aspire 17 OpenTelemetry Traces](docs/images/aspire-resources.png)
 ### Agile Sprint Delivery Proof (Jira `AEGIS Sprint 1`)
 Because Jira Cloud Free restricts public anonymous browsing, our completed Scrum sprint backlog (`AEGIS-1` through `AEGIS-7`) is archived below alongside `docs/agile/sprint-summary.md`:
 
