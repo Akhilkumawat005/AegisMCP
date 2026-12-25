@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AegisMCP - Control Plane Dashboard</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --blue: #38bdf8; --green: #4ade80; --amber: #fbbf24; --red: #f87171; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
+    h1 { margin: 0; font-size: 22px; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #0c4a6e; color: var(--blue); }
+    .badge.ok { background: #052e16; color: var(--green); }
+    .badge.err { background: #450a0a; color: var(--red); }
+    .banner { display: none; background: #451a03; border: 1px solid var(--amber); color: var(--amber); padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .kpi-val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    .ok { color: var(--green); } .warn { color: var(--amber); } .err { color: var(--red); }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    select, input, button { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+    button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
+    button:hover { opacity: .9; }
+    button.approve { background: #16a34a; border-color: #16a34a; padding: 5px 10px; font-size: 12px; margin-right: 4px; }
+    button.reject { background: #dc2626; border-color: #dc2626; padding: 5px 10px; font-size: 12px; }
+    pre { background: #020617; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; max-height: 200px; margin: 8px 0 0; white-space: pre-wrap; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .pill.PENDING { background: #451a03; color: var(--amber); }
+    .pill.APPROVED, .pill.APPROVED_EXECUTED, .pill.ALLOWED { background: #052e16; color: var(--green); }
+    .pill.REJECTED, .pill.EXPIRED, .pill.DENIED, .pill.EXPIRED_FAIL_CLOSED { background: #450a0a; color: var(--red); }
+    .pill.APPROVAL_REQUIRED { background: #172554; color: var(--blue); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div id="warnBanner" class="banner"></div>
+  <header>
+    <div>
+      <h1>AegisMCP Control Plane</h1>
+      <div style="color: var(--muted); font-size: 13px;">Stateless MCP 2026-07-28 &amp; Resilient LLM Governance Gateway</div>
+    </div>
+    <div>
+      <span class="badge" id="healthBadge">Checking health...</span>
+      <button onclick="refreshAll()" style="margin-left:8px;">Refresh</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <div class="kpi-label">Primary Circuit Breaker</div>
+      <div class="kpi-val" id="cbState">-</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Vegas Adaptive Limit (llm-chat)</div>
+      <div class="kpi-val" id="vegasLimit">-</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Fallback Failovers Rescued</div>
+      <div class="kpi-val" id="fallbackCount">0</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">TPM / Tier-2 Shed Rejects</div>
+      <div class="kpi-val" id="shedCount">0</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Interactive LLM Gateway Playground (Reserve-and-Settle + Failover)</h2>
+    <div class="controls">
+      <select id="vkey">
+        <option value="vk-dev-demo-001">vk-dev-demo-001 (tenant-alpha, 60k TPM)</option>
+        <option value="vk-tight-budget-003">vk-tight-budget-003 (tenant-tight, 300 TPM)</option>
+        <option value="vk-restricted-002">vk-restricted-002 (tenant-beta, chat-fast only)</option>
+      </select>
+      <select id="model">
+        <option value="chat-fast">chat-fast</option>
+        <option value="reasoning-primary">reasoning-primary</option>
+      </select>
+      <select id="priority">
+        <option value="Tier-0">Tier-0 (Critical)</option>
+        <option value="Tier-1">Tier-1 (Standard)</option>
+        <option value="Tier-2">Tier-2 (Background)</option>
+      </select>
+      <input id="prompt" value="Explain why open-model load tests prevent Coordinated Omission" style="flex:1; min-width:220px;" />
+      <button onclick="sendChat()">Send Request</button>
+    </div>
+    <pre id="chatOut">Click "Send Request" to inspect provider routing, fallback headers, and Redis TPM settlement...</pre>
+  </div>
+
+  <div class="card">
+    <h2>Human-in-the-Loop (HITL) Approval Queue (Fail-Closed Durable Timer)</h2>
+    <table>
+      <thead>
+        <tr><th>Workflow ID</th><th>Tool</th><th>Subject</th><th>Status</th><th>Deadline</th><th>Actions</th></tr>
+      </thead>
+      <tbody id="approvalsBody"><tr><td colspan="6" style="color:var(--muted);">Loading...</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Immutable Action Receipts (PostgreSQL + NATS JetStream Outbox)</h2>
+    <table>
+      <thead>
+        <tr><th>Time</th><th>Tool</th><th>Verdict</th><th>Status</th><th>Latency</th><th>Trace ID</th></tr>
+      </thead>
+      <tbody id="receiptsBody"><tr><td colspan="6" style="color:var(--muted);">Loading...</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+var cbMap = { 0: ['CLOSED', 'ok'], 1: ['OPEN (Failover)', 'err'], 2: ['HALF-OPEN', 'warn'] };
+
+function esc(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+async function refreshAll() {
+  var banner = document.getElementById('warnBanner');
+  if (window.location.protocol === 'file:') {
+    banner.style.display = 'block';
+    banner.textContent = 'You opened index.html as a local file. Start aspire run and open http://127.0.0.1:5000/ in your browser instead.';
+  }
+
+  var badge = document.getElementById('healthBadge');
+  try {
+    var h = await fetch('/health', { cache: 'no-store' });
+    if (h.ok) {
+      badge.textContent = 'Gateway Healthy';
+      badge.className = 'badge ok';
+    } else {
+      badge.textContent = 'HTTP ' + h.status;
+      badge.className = 'badge err';
+    }
+  } catch (err) {
+    badge.textContent = 'Offline';
+    badge.className = 'badge err';
+  }
+
+  try {
+    var mRes = await fetch('/metrics/summary', { cache: 'no-store' });
+    if (!mRes.ok) throw new Error('HTTP ' + mRes.status);
+    var m = await mRes.json();
+
+    var cbStates = m.circuit_breaker_state || {};
+    var stateCode = cbStates['llm-primary'] !== undefined ? cbStates['llm-primary'] : 0;
+    var pair = cbMap[stateCode] || ['UNKNOWN', 'warn'];
+    var cbEl = document.getElementById('cbState');
+    cbEl.textContent = pair[0];
+    cbEl.className = 'kpi-val ' + pair[1];
+
+    var limits = m.concurrency_limit || {};
+    var llmStats = limits['llm-chat'];
+    var llmLimit = llmStats ? llmStats.limit : 150;
+    var inFlight = llmStats ? llmStats.in_flight : 0;
+    document.getElementById('vegasLimit').textContent = inFlight + ' / ' + llmLimit;
+
+    document.getElementById('fallbackCount').textContent = m.fallback_triggered_total || 0;
+    var shedObj = m.load_shed_total || {};
+    var shedTotal = m.tpm_rejected_total || 0;
+    Object.keys(shedObj).forEach(function (k) { shedTotal += shedObj[k]; });
+    document.getElementById('shedCount').textContent = shedTotal;
+  } catch (err) {
+    document.getElementById('cbState').textContent = 'Error';
+    document.getElementById('vegasLimit').textContent = err.message;
+  }
+
+  try {
+    var aRes = await fetch('/v1/approvals', { cache: 'no-store' });
+    if (!aRes.ok) throw new Error('HTTP ' + aRes.status);
+    var a = await aRes.json();
+    var list = a.approvals || [];
+    if (list.length === 0) {
+      document.getElementById('approvalsBody').innerHTML = '<tr><td colspan="6" style="color:var(--muted);">No approval workflows yet.</td></tr>';
+    } else {
+      document.getElementById('approvalsBody').innerHTML = list.map(function (x) {
+        var actionHtml = x.status === 'PENDING'
+          ? '<button class="approve" onclick="decide(\'' + esc(x.workflowInstanceId) + '\',\'APPROVE\')">Approve</button>' +
+            '<button class="reject" onclick="decide(\'' + esc(x.workflowInstanceId) + '\',\'REJECT\')">Reject</button>'
+          : esc(x.decidedBy || '-');
+        return '<tr>' +
+          '<td style="font-family:monospace;font-size:12px;">' + esc(x.workflowInstanceId) + '</td>' +
+          '<td>' + esc(x.toolName) + '</td>' +
+          '<td>' + esc(x.subject) + '</td>' +
+          '<td><span class="pill ' + esc(x.status) + '">' + esc(x.status) + '</span></td>' +
+          '<td>' + new Date(x.deadlineAt).toLocaleTimeString() + '</td>' +
+          '<td>' + actionHtml + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+  } catch (err) {
+    document.getElementById('approvalsBody').innerHTML = '<tr><td colspan="6" class="err">Failed to load approvals: ' + esc(err.message) + '</td></tr>';
+  }
+
+  try {
+    var rRes = await fetch('/v1/receipts', { cache: 'no-store' });
+    if (!rRes.ok) throw new Error('HTTP ' + rRes.status);
+    var r = await rRes.json();
+    var rList = (r.receipts || []).slice(0, 12);
+    if (rList.length === 0) {
+      document.getElementById('receiptsBody').innerHTML = '<tr><td colspan="6" style="color:var(--muted);">No action receipts yet.</td></tr>';
+    } else {
+      document.getElementById('receiptsBody').innerHTML = rList.map(function (x) {
+        return '<tr>' +
+          '<td>' + new Date(x.createdAt).toLocaleTimeString() + '</td>' +
+          '<td>' + esc(x.invokedTool) + '</td>' +
+          '<td><span class="pill ' + esc(x.policyVerdict) + '">' + esc(x.policyVerdict) + '</span></td>' +
+          '<td>' + esc(x.statusCode) + '</td>' +
+          '<td>' + esc(x.latencyMs) + ' ms</td>' +
+          '<td style="font-family:monospace;font-size:11px;">' + esc(x.traceId) + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+  } catch (err) {
+    document.getElementById('receiptsBody').innerHTML = '<tr><td colspan="6" class="err">Failed to load receipts: ' + esc(err.message) + '</td></tr>';
+  }
+}
+
+async function sendChat() {
+  var out = document.getElementById('chatOut');
+  out.textContent = 'Sending request...';
+  try {
+    var res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Aegis-Virtual-Key': document.getElementById('vkey').value,
+        'X-Aegis-Priority': document.getElementById('priority').value
+      },
+      body: JSON.stringify({
+        model: document.getElementById('model').value,
+        stream: false,
+        max_tokens: 100,
+        messages: [{ role: 'user', content: document.getElementById('prompt').value }]
+      })
+    });
+    var text = await res.text();
+    out.textContent =
+      'HTTP ' + res.status +
+      ' | Provider: ' + (res.headers.get('X-Aegis-Provider-Used') || 'n/a') +
+      ' | Fallback: ' + (res.headers.get('X-Aegis-Fallback-Triggered') || 'n/a') +
+      ' | TPM Remaining: ' + (res.headers.get('X-Aegis-Tpm-Remaining') || 'n/a') +
+      '\n\n' + text;
+    refreshAll();
+  } catch (err) {
+    out.textContent = 'Request failed: ' + err.message;
+  }
+}
+
+async function decide(workflowId, decision) {
+  await fetch('/v1/approvals/' + encodeURIComponent(workflowId) + '/decision', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision: decision, reviewer: 'dashboard-operator@aegis.dev' })
+  });
+  refreshAll();
+}
+
+refreshAll();
+setInterval(refreshAll, 3000);
+</script>
+</body>
+</html>
