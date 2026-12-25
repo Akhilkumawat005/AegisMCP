@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   lint-pr-title:
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: amannn/action-semantic-pull-request@v6
@@ -26,4 +27,4 @@ jobs:
             ci
           requireScope: true
           subjectPattern: ^\[AEGIS-\d+\]\s.+$
-          subjectPatternError: "PR title must include a Jira key, e.g. feat(bootstrap): [AEGIS-1] scaffold Aspire 17 topology"
+          subjectPatternError: "PR title must include a Jira key, e.g. feat(release): [AEGIS-6] launch v1.0.0"

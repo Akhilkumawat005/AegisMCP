@@ -197,6 +197,9 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
+app.UseDefaultFiles();
+app.UseStaticFiles();
+
 app.MapGet("/health", () => Results.Ok(new { status = "healthy", service = "aegis-gateway" }));
 
 app.MapGet("/metrics/summary", (GatewayMetricsStore metrics, VegasConcurrencyRegistry registry) =>

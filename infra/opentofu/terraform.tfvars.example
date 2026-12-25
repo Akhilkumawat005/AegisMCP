@@ -1,0 +1,8 @@
+gcp_project_id     = "your-gcp-project-id"
+gcp_region         = "us-central1"
+gateway_image      = "us-central1-docker.pkg.dev/your-gcp-project-id/aegis/aegis-gateway:v1.0.0"
+mcp_tools_image    = "us-central1-docker.pkg.dev/your-gcp-project-id/aegis/aegis-mcp-tools:v1.0.0"
+neon_postgres_conn = "Host=ep-xxx.neon.tech;Database=neondb;Username=user;Password=pass;SSL Mode=Require"
+upstash_redis_conn = "your-db.upstash.io:6379,password=xxx,ssl=True"
+synadia_nats_url   = "nats://connect.ngs.global"
+oauth_authority    = "https://your-oidc-issuer/realms/aegis"
