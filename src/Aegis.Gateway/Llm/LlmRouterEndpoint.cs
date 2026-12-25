@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using Aegis.Gateway.Observability;
 using Aegis.Gateway.Resilience;
 using Aegis.Gateway.Security;
 using Polly.CircuitBreaker;
@@ -31,11 +33,16 @@ public static class LlmRouterEndpoint
         await context.Request.Body.CopyToAsync(ms, ct);
         var requestBytes = ms.ToArray();
 
+        var requestedModel = "chat-fast";
         var streamRequested = false;
         var maxTokens = 128;
         using (var reqDoc = JsonDocument.Parse(requestBytes))
         {
             var root = reqDoc.RootElement;
+            if (root.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String)
+            {
+                requestedModel = mEl.GetString() ?? "chat-fast";
+            }
             if (root.TryGetProperty("stream", out var sEl) && sEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
             {
                 streamRequested = sEl.GetBoolean();
@@ -46,7 +53,13 @@ public static class LlmRouterEndpoint
             }
         }
 
-        // Hard gateway output cap so one request can never exceed burst capacity
+        // OpenTelemetry GenAI semantic convention CLIENT span: "{gen_ai.operation.name} {gen_ai.request.model}"
+        using var activity = AegisTelemetry.ActivitySource.StartActivity($"chat {requestedModel}", ActivityKind.Client);
+        activity?.SetTag("gen_ai.operation.name", "chat");
+        activity?.SetTag("gen_ai.request.model", requestedModel);
+        activity?.SetTag("gen_ai.prompt.version", "v1");
+        activity?.SetTag("aegis.tenant.id", policy.TenantId);
+
         if (maxTokens <= 0 || maxTokens > policy.MaxTokensCap)
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -59,7 +72,6 @@ public static class LlmRouterEndpoint
             return;
         }
 
-        // Phase 1: Atomic Redis Reserve (worst-case tokens = prompt estimate + max_tokens)
         var estimatedPromptTokens = Math.Max(16, requestBytes.Length / 4);
         var worstCaseTokens = estimatedPromptTokens + maxTokens;
         var reservation = await tpmLimiter.ReserveAsync(
@@ -68,6 +80,11 @@ public static class LlmRouterEndpoint
         if (!reservation.Allowed)
         {
             metrics.IncrementTpmRejected();
+            activity?.SetTag("aegis.policy.verdict", "DENIED");
+            AegisTelemetry.RequestsTotal.Add(1,
+                new KeyValuePair<string, object?>("model_group", requestedModel),
+                new KeyValuePair<string, object?>("status_class", "4xx"));
+
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
             context.Response.Headers.RetryAfter = reservation.RetryAfterSeconds.ToString();
             await context.Response.WriteAsJsonAsync(new
@@ -81,10 +98,10 @@ public static class LlmRouterEndpoint
             return;
         }
 
-        // Phase 2: Try Primary (resilience pipeline + 2s TTFT timeout) -> Fail over to Backup
         var providerUsed = "llm-primary";
         var fallbackTriggered = false;
         HttpResponseMessage? upstreamResponse = null;
+        var ttftWatch = Stopwatch.StartNew();
 
         try
         {
@@ -113,8 +130,16 @@ public static class LlmRouterEndpoint
                 httpClientFactory.CreateClient("llm-backup"), requestBytes, ct);
         }
 
+        ttftWatch.Stop();
+        activity?.SetTag("gen_ai.provider.name", providerUsed);
+        activity?.SetTag("aegis.policy.verdict", fallbackTriggered ? "FALLBACK" : "ALLOWED");
+
         if (upstreamResponse is null)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, "All upstream providers failed");
+            AegisTelemetry.RequestsTotal.Add(1,
+                new KeyValuePair<string, object?>("model_group", requestedModel),
+                new KeyValuePair<string, object?>("status_class", "5xx"));
             await tpmLimiter.SettleAsync(policy.TenantId, worstCaseTokens, 0, policy.BurstCapacity);
             context.Response.StatusCode = StatusCodes.Status502BadGateway;
             return;
@@ -122,10 +147,25 @@ public static class LlmRouterEndpoint
 
         using (upstreamResponse)
         {
+            var statusCode = (int)upstreamResponse.StatusCode;
+            var statusClass = statusCode >= 500 ? "5xx" : statusCode >= 400 ? "4xx" : "2xx";
+            AegisTelemetry.RequestsTotal.Add(1,
+                new KeyValuePair<string, object?>("model_group", requestedModel),
+                new KeyValuePair<string, object?>("status_class", statusClass));
+            AegisTelemetry.LlmTtftSeconds.Record(ttftWatch.Elapsed.TotalSeconds,
+                new KeyValuePair<string, object?>("model_group", requestedModel),
+                new KeyValuePair<string, object?>("provider", providerUsed));
+
+            if (fallbackTriggered && statusCode < 400)
+            {
+                AegisTelemetry.FallbackSuccessTotal.Add(1,
+                    new KeyValuePair<string, object?>("model_group", requestedModel));
+            }
+
             var actualTokens = 0;
             try
             {
-                context.Response.StatusCode = (int)upstreamResponse.StatusCode;
+                context.Response.StatusCode = statusCode;
                 context.Response.Headers["X-Aegis-Gateway"] = "AegisMCP";
                 context.Response.Headers["X-Aegis-Provider-Used"] = providerUsed;
                 context.Response.Headers["X-Aegis-Fallback-Triggered"] = fallbackTriggered ? "true" : "false";
@@ -136,9 +176,13 @@ public static class LlmRouterEndpoint
                     var bodyText = await upstreamResponse.Content.ReadAsStringAsync(ct);
                     actualTokens = TryExtractTotalTokens(bodyText) ?? estimatedPromptTokens;
 
-                    // Phase 3: Atomic Redis Settle (refunds unused tokens or applies token debt)
                     var afterSettle = await tpmLimiter.SettleAsync(
                         policy.TenantId, worstCaseTokens, actualTokens, policy.BurstCapacity);
+
+                    activity?.SetTag("gen_ai.usage.input_tokens", estimatedPromptTokens);
+                    activity?.SetTag("gen_ai.usage.output_tokens", Math.Max(0, actualTokens - estimatedPromptTokens));
+                    AegisTelemetry.TokensTotal.Add(actualTokens,
+                        new KeyValuePair<string, object?>("tenant_id", policy.TenantId));
 
                     context.Response.Headers["X-Aegis-Tpm-Actual"] = actualTokens.ToString();
                     context.Response.Headers["X-Aegis-Tpm-Remaining"] = afterSettle.ToString();
@@ -169,13 +213,17 @@ public static class LlmRouterEndpoint
                     }
 
                     if (actualTokens == 0) actualTokens = estimatedPromptTokens;
+                    activity?.SetTag("gen_ai.usage.input_tokens", estimatedPromptTokens);
+                    activity?.SetTag("gen_ai.usage.output_tokens", Math.Max(0, actualTokens - estimatedPromptTokens));
+                    AegisTelemetry.TokensTotal.Add(actualTokens,
+                        new KeyValuePair<string, object?>("tenant_id", policy.TenantId));
+
                     await tpmLimiter.SettleAsync(
                         policy.TenantId, worstCaseTokens, actualTokens, policy.BurstCapacity);
                 }
             }
             catch
             {
-                // Refund full reservation if client disconnected before completion
                 await tpmLimiter.SettleAsync(policy.TenantId, worstCaseTokens, actualTokens, policy.BurstCapacity);
                 throw;
             }
@@ -207,7 +255,6 @@ public static class LlmRouterEndpoint
         }
         catch (JsonException)
         {
-            // Ignore non-usage chunks
         }
         return null;
     }

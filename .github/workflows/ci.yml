@@ -1,0 +1,28 @@
+name: Build, Chaos Tests & SRE Alert Rules CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  dotnet-and-chaos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build solution
+        run: dotnet build --configuration Release
+      - name: Run unit & Testcontainers/Toxiproxy chaos tests
+        run: dotnet test --configuration Release --no-build --verbosity normal
+
+  sre-burn-rate-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and unit-test Prometheus SRE burn-rate rules
+        run: |
+          docker run --rm -v "$PWD/observability:/w:ro" -w /w --entrypoint promtool prom/prometheus:v3.16.0 check rules slo-alerts.yml
+          docker run --rm -v "$PWD/observability:/w:ro" -w /w --entrypoint promtool prom/prometheus:v3.16.0 test rules slo-alerts-test.yml

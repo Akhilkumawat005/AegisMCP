@@ -34,7 +34,14 @@ public sealed class VirtualKeyMiddleware(RequestDelegate next, ILogger<VirtualKe
             TpmLimit: 300,
             BurstCapacity: 300,
             MaxTokensCap: 200,
-            AllowedModels: new(StringComparer.OrdinalIgnoreCase) { "chat-fast" })
+            AllowedModels: new(StringComparer.OrdinalIgnoreCase) { "chat-fast" }),
+        ["vk-bench-load-004"] = new(
+            TenantId: "tenant-bench",
+            Team: "sre-benchmarks",
+            TpmLimit: 5_000_000,
+            BurstCapacity: 5_000_000,
+            MaxTokensCap: 2_048,
+            AllowedModels: new(StringComparer.OrdinalIgnoreCase) { "chat-fast", "reasoning-primary" })
     };
 
     public async Task InvokeAsync(HttpContext context)
