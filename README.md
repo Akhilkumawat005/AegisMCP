@@ -24,43 +24,47 @@ When teams move AI agents from prototypes into production, basic HTTP proxies an
 ## Architecture Overview
 
 ```mermaid
-flowchart TB
-    Client["AI Agents / Clients / Embedded Dashboard UI"]
+flowchart LR
+    Client["AI Agents / Clients<br/>Dashboard UI (:5000)"]
 
     subgraph Gateway["Aegis.Gateway (.NET 10 LTS + YARP :5000)"]
-        direction TB
-        Edge["1. Edge Security<br/>OAuth 2.1 (aud/iss/CIMD) | MCP 2026-07-28 | Anti-Token-Passthrough | Virtual Keys"]
-        Traffic["2. Traffic & Cost Control<br/>Atomic Redis Lua Reserve-and-Settle TPM | TCP Vegas Priority Shedding (Tier-0/1/2)"]
-        Failover["3. LLM Resilience Pipeline (Polly v8)<br/>10s Total Timeout -> Jittered Retry -> Circuit Breaker -> 2s TTFT Timeout"]
-        Correctness["4. Policy & Durability (WolverineFx v6)<br/>PostgreSQL Policy Gate | SHA-256 Idempotency | Transactional Outbox & Fail-Closed Timer"]
-        Edge --> Traffic --> Failover --> Correctness
+        Edge["1. Edge Security & Traffic Control<br/>OAuth 2.1 (aud/iss/CIMD) | MCP 2026-07-28<br/>Anti-Token-Passthrough | Virtual Keys<br/>Redis Lua TPM | TCP Vegas (Tier-0/1/2)"]
+        LlmPath["2A. LLM Failover (Polly v8)<br/>10s Total -> Jittered Retry<br/>Circuit Breaker -> 2s TTFT"]
+        McpPath["2B. Policy & Outbox (WolverineFx v6)<br/>Policy Gate | SHA-256 Idempotency<br/>Fail-Closed HITL Timer & Outbox"]
+        Edge -->|"/v1/chat/completions"| LlmPath
+        Edge -->|"/mcp (tools/call)"| McpPath
     end
 
-    Keycloak["Keycloak 26.8 (:8080)<br/>OAuth 2.1 OIDC / JWKS / CIMD"]
-    Redis["Redis<br/>Atomic Lua TPM Buckets"]
-    Postgres["PostgreSQL<br/>Policies | Idempotency | Approvals | Receipts | Outbox"]
+    subgraph LlmUpstreams["LLM Upstreams ($0 Mock SSE)"]
+        Toxi["Shopify Toxiproxy (:8666)<br/>Fault Injection"]
+        Primary["Mock LLM Primary (:5101)<br/>Streaming SSE"]
+        Backup["Mock LLM Backup (:5102)<br/>Direct Failover"]
+        Toxi -->|"Latency / Hang"| Primary
+    end
 
-    Toxi["Shopify Toxiproxy (:8666)<br/>Chaos Fault-Injection Boundary"]
-    Primary["Mock LLM Primary (:5101)<br/>Streaming SSE ($0 Cost)"]
-    Backup["Mock LLM Backup (:5102)<br/>Direct Failover Target"]
+    subgraph McpPlane["Python MCP & Event Plane"]
+        Nats["NATS JetStream 2.15<br/>Stream: AEGIS_AUDIT"]
+        Python["Aegis.McpTools (Python 3.14 :8001)<br/>MCP SDK v2 | FastAPI | FastStream"]
+        Nats -->|"Async Consume"| Python
+    end
 
-    Nats["NATS JetStream<br/>Stream: AEGIS_AUDIT"]
-    Python["Aegis.McpTools (Python 3.14 :8001)<br/>Official MCP SDK v2 | FastAPI | FastStream Auditor"]
-    Otel["Observability & SRE Stack<br/>Aspire 17 Dashboard | OTel Collector Tail Sampling<br/>Prometheus promtool Burn-Rate Alerts (14.4x / 6x / 1x)"]
+    subgraph Platform["Identity, State & Observability"]
+        Keycloak["Keycloak 26.8 (:8080)<br/>OAuth 2.1 / JWKS / CIMD"]
+        Redis["Redis 8.10<br/>Atomic Lua TPM Buckets"]
+        Postgres["PostgreSQL 18.6<br/>Policies | Idempotency | Approvals | Outbox"]
+        Otel["Observability & SRE<br/>Aspire 17 | OTel Tail Sampling<br/>Prometheus promtool (14.4x/6x/1x)"]
+    end
 
-    Client -->|"OAuth 2.1 Bearer JWT or X-Aegis-Virtual-Key"| Edge
-    Edge -.->|"JWKS / PRM Validation"| Keycloak
-    Traffic <-->|"Reserve & Settle (Token Debt)"| Redis
-    Correctness <-->|"Single ACID Transaction + Durable Timer"| Postgres
+    Client -->|"JWT / Virtual Key"| Edge
+    Edge -.->|"JWKS / PRM"| Keycloak
+    Edge <-->|"Reserve & Settle"| Redis
+    Edge -.->|"OTLP (gen_ai.*)"| Otel
+    McpPath <-->|"ACID Outbox & Timer"| Postgres
 
-    Failover -->|"Primary LLM Route"| Toxi
-    Toxi -->|"Latency / Hang Injection"| Primary
-    Failover -->|"Automatic Failover on Hang / Open Circuit"| Backup
-
-    Correctness -->|"HTTP /mcp (read_only & Approved Tools)"| Python
-    Correctness -->|"Outbox Event (ActionReceiptCreated)"| Nats
-    Nats -->|"Async JetStream Consume (/audit/recent)"| Python
-    Gateway -->|"OTLP Traces (gen_ai.*) & Metrics"| Otel
+    LlmPath -->|"Primary"| Toxi
+    LlmPath -->|"Failover"| Backup
+    McpPath -->|"HTTP /mcp"| Python
+    McpPath -->|"ActionReceipt"| Nats
 ```
 
 ---
